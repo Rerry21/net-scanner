@@ -3,11 +3,14 @@ mod ports;
 mod scanner;
 mod target;
 
+use std::io::IsTerminal;
 use std::net::IpAddr;
+use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
+use futures::StreamExt;
 
 use limiter::RateLimiter;
 use ports::PortSpec;
@@ -80,8 +83,14 @@ enum Commands {
     },
 }
 
+struct Outcome {
+    results: Vec<PortResult>,
+    total: usize,
+    interrupted: bool,
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     match cli.command {
@@ -111,7 +120,7 @@ async fn run_scan(
     config: ScanConfig,
     limiter: &RateLimiter,
     verbose: bool,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let ips = target.addresses()?;
 
     let rate_note = match limiter.per_second() {
@@ -126,14 +135,110 @@ async fn run_scan(
     );
 
     let started = Instant::now();
-    let hosts = scanner::scan_targets(&ips, ports.ports(), config, limiter).await;
+    let live = std::io::stderr().is_terminal();
+    let outcome = collect_results(&ips, ports.ports(), config, limiter, live).await;
+
+    let done = outcome.results.len();
+    let hosts = scanner::group_by_host(outcome.results);
+
+    if outcome.interrupted {
+        println!(
+            "\nInterrupted: {done} of {} checks completed. Partial results:",
+            outcome.total
+        );
+    }
 
     for (ip, results) in &hosts {
         print_report(*ip, results, verbose);
     }
 
-    println!("\nScan finished in {:.2} s", started.elapsed().as_secs_f64());
-    Ok(())
+    let status = if outcome.interrupted {
+        "interrupted"
+    } else {
+        "finished"
+    };
+    println!("\nScan {status} in {:.2} s", started.elapsed().as_secs_f64());
+
+    Ok(if outcome.interrupted {
+        ExitCode::from(130)
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+async fn collect_results(
+    ips: &[IpAddr],
+    ports: &[u16],
+    config: ScanConfig,
+    limiter: &RateLimiter,
+    live: bool,
+) -> Outcome {
+    let total = ips.len() * ports.len();
+    let started = Instant::now();
+    let mut results = Vec::new();
+    let mut open = 0usize;
+    let mut interrupted = false;
+
+    let mut stream = std::pin::pin!(scanner::scan_stream(ips, ports, config, limiter));
+    let mut ticker = tokio::time::interval(Duration::from_millis(200));
+    let mut ctrl_c = std::pin::pin!(tokio::signal::ctrl_c());
+
+    loop {
+        tokio::select! {
+            biased;
+
+            _ = &mut ctrl_c => {
+                interrupted = true;
+                break;
+            }
+            _ = ticker.tick() => {
+                if live {
+                    draw_progress(results.len(), total, open, started.elapsed());
+                }
+            }
+            next = stream.next() => {
+                match next {
+                    Some(result) => {
+                        if result.state == PortState::Open {
+                            open += 1;
+                            if live {
+                                announce(&result);
+                            }
+                        }
+                        results.push(result);
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    if live {
+        clear_progress();
+    }
+
+    Outcome {
+        results,
+        total,
+        interrupted,
+    }
+}
+
+fn draw_progress(done: usize, total: usize, open: usize, elapsed: Duration) {
+    let percent = if total == 0 { 100 } else { done * 100 / total };
+    eprint!(
+        "\r[{done}/{total}] {percent:>3}%  open: {open}  elapsed: {:.1} s   ",
+        elapsed.as_secs_f64()
+    );
+}
+
+fn clear_progress() {
+    eprint!("\r{:<60}\r", "");
+}
+
+fn announce(result: &PortResult) {
+    clear_progress();
+    eprintln!("Discovered open port {}", result.addr);
 }
 
 fn ms(duration: Duration) -> f64 {

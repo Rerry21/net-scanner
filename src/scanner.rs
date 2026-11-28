@@ -4,7 +4,7 @@ use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, Stream, StreamExt};
 use tokio::net::TcpStream;
 
 use crate::limiter::RateLimiter;
@@ -53,23 +53,19 @@ pub struct Latency {
     pub max: Duration,
 }
 
-pub async fn scan_targets(
-    ips: &[IpAddr],
-    ports: &[u16],
+pub fn scan_stream<'a>(
+    ips: &'a [IpAddr],
+    ports: &'a [u16],
     config: ScanConfig,
-    limiter: &RateLimiter,
-) -> Vec<(IpAddr, Vec<PortResult>)> {
+    limiter: &'a RateLimiter,
+) -> impl Stream<Item = PortResult> + 'a {
     let jobs = ips
         .iter()
         .flat_map(move |&ip| ports.iter().map(move |&port| SocketAddr::new(ip, port)));
 
-    let results: Vec<PortResult> = stream::iter(jobs)
-        .map(|addr| scan_port(addr, config, limiter))
+    stream::iter(jobs)
+        .map(move |addr| scan_port(addr, config, limiter))
         .buffer_unordered(config.concurrency.max(1))
-        .collect()
-        .await;
-
-    group_by_host(results)
 }
 
 pub async fn scan_port(addr: SocketAddr, config: ScanConfig, limiter: &RateLimiter) -> PortResult {
@@ -116,7 +112,7 @@ pub fn open_latency(results: &[PortResult]) -> Option<Latency> {
     })
 }
 
-fn group_by_host(results: Vec<PortResult>) -> Vec<(IpAddr, Vec<PortResult>)> {
+pub fn group_by_host(results: Vec<PortResult>) -> Vec<(IpAddr, Vec<PortResult>)> {
     let mut by_host: BTreeMap<IpAddr, Vec<PortResult>> = BTreeMap::new();
 
     for result in results {
@@ -220,21 +216,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_targets_returns_one_result_per_port() {
+    async fn scan_stream_yields_one_result_per_port() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let limiter = unlimited();
 
-        let hosts = scan_targets(&[ip], &[port], config(0), &unlimited()).await;
+        let results: Vec<PortResult> = scan_stream(&[ip], &[port], config(0), &limiter)
+            .collect()
+            .await;
 
-        assert_eq!(hosts.len(), 1);
-        assert_eq!(hosts[0].0, ip);
-        assert_eq!(hosts[0].1.len(), 1);
-        assert_eq!(hosts[0].1[0].addr.port(), port);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].addr, SocketAddr::new(ip, port));
     }
 
     #[tokio::test]
-    async fn concurrent_scan_returns_sorted_results() {
+    async fn concurrent_scan_finds_every_port() {
         let listeners: Vec<TcpListener> = (0..4)
             .map(|_| TcpListener::bind("127.0.0.1:0").unwrap())
             .collect();
@@ -248,8 +245,12 @@ mod tests {
             concurrency: 4,
             ..config(0)
         };
+        let limiter = unlimited();
 
-        let hosts = scan_targets(&[ip], &ports, concurrent, &unlimited()).await;
+        let results: Vec<PortResult> = scan_stream(&[ip], &ports, concurrent, &limiter)
+            .collect()
+            .await;
+        let hosts = group_by_host(results);
 
         let scanned: Vec<u16> = hosts[0].1.iter().map(|r| r.addr.port()).collect();
         assert_eq!(scanned, ports);
@@ -263,15 +264,17 @@ mod tests {
             concurrency: 64,
             ..config(0)
         };
+        let limiter = unlimited();
 
-        assert!(scan_targets(&[ip], &[], many, &unlimited())
-            .await
-            .is_empty());
+        let empty: Vec<PortResult> = scan_stream(&[ip], &[], many, &limiter).collect().await;
+        assert!(empty.is_empty());
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let hosts = scan_targets(&[ip], &[port], many, &unlimited()).await;
-        assert_eq!(hosts[0].1.len(), 1);
+        let found: Vec<PortResult> = scan_stream(&[ip], &[port], many, &limiter)
+            .collect()
+            .await;
+        assert_eq!(found.len(), 1);
     }
 
     #[test]
