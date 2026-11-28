@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
@@ -5,6 +6,11 @@ use std::time::{Duration, Instant};
 
 use futures::stream::{self, StreamExt};
 use tokio::net::TcpStream;
+
+use crate::limiter::RateLimiter;
+
+const BACKOFF_BASE: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScanConfig {
@@ -47,22 +53,31 @@ pub struct Latency {
     pub max: Duration,
 }
 
-pub async fn scan_host(ip: IpAddr, ports: &[u16], config: ScanConfig) -> Vec<PortResult> {
-    let mut results: Vec<PortResult> = stream::iter(ports.iter().copied())
-        .map(|port| scan_port(SocketAddr::new(ip, port), config))
+pub async fn scan_targets(
+    ips: &[IpAddr],
+    ports: &[u16],
+    config: ScanConfig,
+    limiter: &RateLimiter,
+) -> Vec<(IpAddr, Vec<PortResult>)> {
+    let jobs = ips
+        .iter()
+        .flat_map(move |&ip| ports.iter().map(move |&port| SocketAddr::new(ip, port)));
+
+    let results: Vec<PortResult> = stream::iter(jobs)
+        .map(|addr| scan_port(addr, config, limiter))
         .buffer_unordered(config.concurrency.max(1))
         .collect()
         .await;
 
-    results.sort_by_key(|r| r.addr.port());
-    results
+    group_by_host(results)
 }
 
-pub async fn scan_port(addr: SocketAddr, config: ScanConfig) -> PortResult {
+pub async fn scan_port(addr: SocketAddr, config: ScanConfig, limiter: &RateLimiter) -> PortResult {
     let mut attempts = 0;
 
     let (state, reason, elapsed) = loop {
         attempts += 1;
+        limiter.acquire().await;
 
         let started = Instant::now();
         let (state, reason) = attempt(addr, config.timeout).await;
@@ -71,6 +86,8 @@ pub async fn scan_port(addr: SocketAddr, config: ScanConfig) -> PortResult {
         if state != PortState::Filtered || attempts > config.retries {
             break (state, reason, elapsed);
         }
+
+        tokio::time::sleep(backoff_delay(attempts)).await;
     };
 
     PortResult {
@@ -97,6 +114,26 @@ pub fn open_latency(results: &[PortResult]) -> Option<Latency> {
         avg: total / count,
         max: *times.iter().max()?,
     })
+}
+
+fn group_by_host(results: Vec<PortResult>) -> Vec<(IpAddr, Vec<PortResult>)> {
+    let mut by_host: BTreeMap<IpAddr, Vec<PortResult>> = BTreeMap::new();
+
+    for result in results {
+        by_host.entry(result.addr.ip()).or_default().push(result);
+    }
+    for list in by_host.values_mut() {
+        list.sort_by_key(|r| r.addr.port());
+    }
+
+    by_host.into_iter().collect()
+}
+
+fn backoff_delay(failed_attempts: u32) -> Duration {
+    let exponent = failed_attempts.saturating_sub(1).min(10);
+    BACKOFF_BASE
+        .saturating_mul(1u32 << exponent)
+        .min(BACKOFF_MAX)
 }
 
 async fn attempt(addr: SocketAddr, limit: Duration) -> (PortState, &'static str) {
@@ -133,9 +170,13 @@ mod tests {
         }
     }
 
-    fn fake(state: PortState, millis: u64) -> PortResult {
+    fn unlimited() -> RateLimiter {
+        RateLimiter::new(None)
+    }
+
+    fn fake(addr: &str, state: PortState, millis: u64) -> PortResult {
         PortResult {
-            addr: "127.0.0.1:80".parse().unwrap(),
+            addr: addr.parse().unwrap(),
             state,
             reason: "test",
             attempts: 1,
@@ -148,7 +189,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let result = scan_port(addr, config(0)).await;
+        let result = scan_port(addr, config(0), &unlimited()).await;
 
         assert_eq!(result.state, PortState::Open);
         assert_eq!(result.reason, "connected");
@@ -160,7 +201,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let result = scan_port(addr, config(3)).await;
+        let result = scan_port(addr, config(3), &unlimited()).await;
 
         assert_eq!(result.state, PortState::Open);
         assert_eq!(result.attempts, 1);
@@ -179,15 +220,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn scan_host_returns_one_result_per_port() {
+    async fn scan_targets_returns_one_result_per_port() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
 
-        let results = scan_host(ip, &[port], config(0)).await;
+        let hosts = scan_targets(&[ip], &[port], config(0), &unlimited()).await;
 
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].addr.port(), port);
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].0, ip);
+        assert_eq!(hosts[0].1.len(), 1);
+        assert_eq!(hosts[0].1[0].addr.port(), port);
     }
 
     #[tokio::test]
@@ -206,11 +249,11 @@ mod tests {
             ..config(0)
         };
 
-        let results = scan_host(ip, &ports, concurrent).await;
+        let hosts = scan_targets(&[ip], &ports, concurrent, &unlimited()).await;
 
-        let scanned: Vec<u16> = results.iter().map(|r| r.addr.port()).collect();
+        let scanned: Vec<u16> = hosts[0].1.iter().map(|r| r.addr.port()).collect();
         assert_eq!(scanned, ports);
-        assert!(results.iter().all(|r| r.state == PortState::Open));
+        assert!(hosts[0].1.iter().all(|r| r.state == PortState::Open));
     }
 
     #[tokio::test]
@@ -221,19 +264,53 @@ mod tests {
             ..config(0)
         };
 
-        assert!(scan_host(ip, &[], many).await.is_empty());
+        assert!(scan_targets(&[ip], &[], many, &unlimited())
+            .await
+            .is_empty());
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert_eq!(scan_host(ip, &[port], many).await.len(), 1);
+        let hosts = scan_targets(&[ip], &[port], many, &unlimited()).await;
+        assert_eq!(hosts[0].1.len(), 1);
+    }
+
+    #[test]
+    fn group_by_host_sorts_hosts_and_ports() {
+        let results = vec![
+            fake("10.0.0.2:80", PortState::Open, 1),
+            fake("10.0.0.1:443", PortState::Open, 1),
+            fake("10.0.0.1:22", PortState::Closed, 1),
+            fake("10.0.0.2:21", PortState::Closed, 1),
+        ];
+
+        let hosts = group_by_host(results);
+
+        assert_eq!(hosts.len(), 2);
+        assert_eq!(hosts[0].0.to_string(), "10.0.0.1");
+        assert_eq!(hosts[1].0.to_string(), "10.0.0.2");
+
+        let first: Vec<u16> = hosts[0].1.iter().map(|r| r.addr.port()).collect();
+        let second: Vec<u16> = hosts[1].1.iter().map(|r| r.addr.port()).collect();
+        assert_eq!(first, [22, 443]);
+        assert_eq!(second, [21, 80]);
+    }
+
+    #[test]
+    fn backoff_doubles_and_is_capped() {
+        assert_eq!(backoff_delay(1), Duration::from_millis(100));
+        assert_eq!(backoff_delay(2), Duration::from_millis(200));
+        assert_eq!(backoff_delay(3), Duration::from_millis(400));
+        assert_eq!(backoff_delay(5), Duration::from_millis(1600));
+        assert_eq!(backoff_delay(6), BACKOFF_MAX);
+        assert_eq!(backoff_delay(100), BACKOFF_MAX);
     }
 
     #[test]
     fn latency_uses_only_open_ports() {
         let results = vec![
-            fake(PortState::Open, 2),
-            fake(PortState::Closed, 2000),
-            fake(PortState::Open, 4),
+            fake("127.0.0.1:80", PortState::Open, 2),
+            fake("127.0.0.1:81", PortState::Closed, 2000),
+            fake("127.0.0.1:82", PortState::Open, 4),
         ];
 
         let latency = open_latency(&results).unwrap();
@@ -245,7 +322,8 @@ mod tests {
 
     #[test]
     fn latency_is_none_without_open_ports() {
-        assert_eq!(open_latency(&[fake(PortState::Closed, 5)]), None);
+        let closed = fake("127.0.0.1:80", PortState::Closed, 5);
+        assert_eq!(open_latency(&[closed]), None);
         assert_eq!(open_latency(&[]), None);
     }
 }

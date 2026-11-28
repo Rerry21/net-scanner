@@ -1,3 +1,4 @@
+mod limiter;
 mod ports;
 mod scanner;
 mod target;
@@ -8,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 
+use limiter::RateLimiter;
 use ports::PortSpec;
 use scanner::{PortResult, PortState, ScanConfig};
 use target::Target;
@@ -62,9 +64,16 @@ enum Commands {
             short_alias = 'j',
             default_value_t = 1,
             value_parser = clap::value_parser!(u16).range(1..=5000),
-            help = "Concurrent connections (1-5000)"
+            help = "Concurrent connections across all hosts (1-5000)"
         )]
         concurrency: u16,
+
+        #[arg(
+            long,
+            value_parser = clap::value_parser!(u32).range(1..=100_000),
+            help = "Max connection attempts per second (default: unlimited)"
+        )]
+        rate: Option<u32>,
 
         #[arg(short, long, help = "Also list closed and filtered ports")]
         verbose: bool,
@@ -82,6 +91,7 @@ async fn main() -> Result<()> {
             timeout,
             retries,
             concurrency,
+            rate,
             verbose,
         } => {
             let config = ScanConfig {
@@ -89,7 +99,8 @@ async fn main() -> Result<()> {
                 retries,
                 concurrency: usize::from(concurrency),
             };
-            run_scan(&target, &ports, config, verbose).await
+            let limiter = RateLimiter::new(rate);
+            run_scan(&target, &ports, config, &limiter, verbose).await
         }
     }
 }
@@ -98,21 +109,27 @@ async fn run_scan(
     target: &Target,
     ports: &PortSpec,
     config: ScanConfig,
+    limiter: &RateLimiter,
     verbose: bool,
 ) -> Result<()> {
     let ips = target.addresses()?;
+
+    let rate_note = match limiter.per_second() {
+        Some(rate) => format!(", rate limit {rate}/s"),
+        None => String::new(),
+    };
     println!(
-        "Scanning {target}: {} address(es), {} port(s), concurrency {}",
+        "Scanning {target}: {} address(es), {} port(s), concurrency {}{rate_note}",
         ips.len(),
         ports.ports().len(),
         config.concurrency
     );
 
     let started = Instant::now();
+    let hosts = scanner::scan_targets(&ips, ports.ports(), config, limiter).await;
 
-    for ip in ips {
-        let results = scanner::scan_host(ip, ports.ports(), config).await;
-        print_report(ip, &results, verbose);
+    for (ip, results) in &hosts {
+        print_report(*ip, results, verbose);
     }
 
     println!("\nScan finished in {:.2} s", started.elapsed().as_secs_f64());
@@ -124,6 +141,18 @@ fn ms(duration: Duration) -> f64 {
 }
 
 fn print_report(ip: IpAddr, results: &[PortResult], verbose: bool) {
+    let count = |state: PortState| results.iter().filter(|r| r.state == state).count();
+    let (open, closed, filtered) = (
+        count(PortState::Open),
+        count(PortState::Closed),
+        count(PortState::Filtered),
+    );
+
+    if !verbose && open == 0 {
+        println!("\nHost {ip}: no open ports ({closed} closed, {filtered} filtered)");
+        return;
+    }
+
     println!("\nHost {ip}");
     println!(
         "{:<7} {:<9} {:<24} {:>5} {:>10}",
@@ -144,13 +173,7 @@ fn print_report(ip: IpAddr, results: &[PortResult], verbose: bool) {
         );
     }
 
-    let count = |state: PortState| results.iter().filter(|r| r.state == state).count();
-    println!(
-        "{} open, {} closed, {} filtered",
-        count(PortState::Open),
-        count(PortState::Closed),
-        count(PortState::Filtered)
-    );
+    println!("{open} open, {closed} closed, {filtered} filtered");
 
     if let Some(latency) = scanner::open_latency(results) {
         println!(
